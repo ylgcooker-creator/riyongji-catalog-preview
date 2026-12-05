@@ -18,6 +18,16 @@
 body {
   margin: 0;
 }
+html.wx-store-entry,
+html.wx-store-entry body {
+  overscroll-behavior-x: none;
+}
+.wx-store-entry .hero,
+.wx-store-entry .grid,
+.wx-store-entry .detail-visual,
+.wx-store-entry .pick-list {
+  touch-action: pan-y pinch-zoom;
+}
 button,
 input,
 a {

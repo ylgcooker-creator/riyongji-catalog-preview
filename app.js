@@ -12,9 +12,14 @@
     ...categories,
   ]
   const storageKey = 'catalog:picks:' + location.pathname
+  const resumeKey = 'catalog:recent-position:' + location.pathname
   const isWeb = /^https?:$/.test(location.protocol)
   const isLocal =
     !isWeb || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)
+  const iosWeChat =
+    /MicroMessenger/i.test(navigator.userAgent) &&
+    (/iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
   const esc = (value) =>
     String(value ?? '').replace(
       /[&<>"']/g,
@@ -38,6 +43,8 @@
   let noticeTimer
   let returnFocus
   let overlayLink = ''
+  let dialogPage = ''
+  let dismissPending = false
   let fallbackPicks = []
 
   function loadPicks() {
@@ -75,7 +82,9 @@
         missing: requested.filter((id) => !byId.has(id)).length,
       }
     }
-    return { name: params.get('view') === 'picks' ? 'picks' : 'home' }
+    if (params.get('view') === 'picks') return { name: 'picks' }
+    const category = params.get('category')
+    return { name: 'home', category: categoryName(category) ? category : 'all' }
   }
   function address(values = {}) {
     const url = new URL(location.href)
@@ -86,27 +95,67 @@
     else url.hash = params
     return url.href
   }
-  function navigate(values, preserveFilter = true) {
-    if (!preserveFilter) {
-      filter = 'all'
-      phrase = ''
-    }
-    const here = location.href
-    const next = address(values)
-    if (here !== next) {
-      const previous = Object.assign({}, history.state, {
+  function snapshot() {
+    return { ...history.state, filter, phrase, scroll: window.scrollY }
+  }
+  function catalogAddress(category) {
+    return address(category === 'all' ? {} : { category })
+  }
+  function setCatalog(category, text, editing = false) {
+    if (category === filter && text === phrase) return
+    try {
+      const next = {
+        fromCatalog: true,
+        editing,
+        filter: category,
+        phrase: text,
         scroll: window.scrollY,
-        filter: filter,
-        phrase: phrase,
-      })
+      }
+      if (editing && history.state?.editing) {
+        history.replaceState(next, '', catalogAddress(category))
+      } else {
+        history.replaceState(snapshot(), '', location.href)
+        history.pushState(next, '', catalogAddress(category))
+      }
+    } catch (_) {
+      // Filtering also works in viewers with restricted session history.
+    }
+    filter = category
+    phrase = text
+    const input = document.querySelector('#query')
+    if (input.value !== text) input.value = text
+    renderGrid()
+    syncSwipeProtection()
+    if (!editing) rememberBrowsePosition()
+  }
+  function navigate(values, preserveFilter = true, replace = false) {
+    const here = location.href
+    const toCatalog = !values.product && !values.view && !values.list
+    if (toCatalog && route().name === 'home' && !preserveFilter) {
+      setCatalog('all', '')
+      window.scrollTo(0, 0)
+      return
+    }
+    const nextFilter = preserveFilter ? filter : 'all'
+    const nextPhrase = preserveFilter ? phrase : ''
+    const next = toCatalog ? catalogAddress(nextFilter) : address(values)
+    if (here !== next) {
+      if (!toCatalog) rememberBrowsePosition()
       try {
-        history.replaceState(previous, '', here)
-        history.pushState({ fromCatalog: true }, '', next)
+        const entry = { filter: nextFilter, phrase: nextPhrase }
+        if (replace) history.replaceState(entry, '', next)
+        else {
+          history.replaceState(snapshot(), '', here)
+          history.pushState({ ...entry, fromCatalog: true }, '', next)
+        }
       } catch (_) {
-        location.assign(next)
+        if (replace) location.replace(next)
+        else location.assign(next)
         return
       }
     }
+    filter = nextFilter
+    phrase = nextPhrase
     closeModal(false)
     render()
     window.scrollTo(0, 0)
@@ -376,6 +425,7 @@
           ]
     document.title = title + ' · ' + shop.name
     refreshNav()
+    syncSwipeProtection()
   }
   function toggle(id) {
     if (!byId.has(id)) return
@@ -403,7 +453,8 @@
     )
   }
   function showModal(title, html, photo = false) {
-    returnFocus = document.activeElement
+    if (overlay.hidden) returnFocus = document.activeElement
+    dialogPage = location.href
     overlay.innerHTML =
       '<section class="modal' +
       (photo ? ' photo-modal' : '') +
@@ -415,14 +466,48 @@
     overlay.hidden = false
     document.body.classList.add('locked')
     overlay.querySelector('button, input, a')?.focus()
+    syncSwipeProtection()
   }
   function closeModal(restore = true) {
     if (overlay.hidden) return
     overlay.hidden = true
     overlay.innerHTML = ''
     overlayLink = ''
+    dialogPage = ''
+    dismissPending = false
     document.body.classList.remove('locked')
     if (restore && returnFocus?.isConnected) returnFocus.focus()
+    syncSwipeProtection()
+  }
+  function openDialog(kind, text) {
+    const dialog = { kind, text }
+    try {
+      const state = snapshot()
+      if (history.state?.catalogDialog) {
+        history.replaceState(
+          { ...state, catalogDialog: dialog },
+          '',
+          location.href,
+        )
+      } else {
+        history.replaceState(state, '', location.href)
+        history.pushState(
+          { ...state, catalogDialog: dialog },
+          '',
+          location.href,
+        )
+      }
+    } catch (_) {
+      // The visible close button remains available without History API support.
+    }
+    dialogs[kind](text)
+  }
+  function dismissDialog() {
+    if (overlay.hidden || dismissPending) return
+    if (history.state?.catalogDialog) {
+      dismissPending = true
+      history.back()
+    } else closeModal()
   }
   const closeButton = () =>
     '<button class="modal-x" data-action="dismiss" aria-label="关闭">' +
@@ -526,14 +611,7 @@
         notify('已复制')
         return
       }
-      showModal(
-        '复制内容',
-        closeButton() +
-          '<h2>长按复制</h2><textarea class="url-field" rows="5" readonly>' +
-          esc(text) +
-          '</textarea>',
-      )
-      overlay.querySelector('textarea').select()
+      openDialog('copy', text)
     }
   }
   function listItems() {
@@ -552,9 +630,9 @@
         .join('\n')
     )
   }
-  const actions = {
-    'shop-code': () => sharing('店铺码', {}),
-    'share-product': () => {
+  const dialogs = {
+    shop: () => sharing('店铺码', {}),
+    product: () => {
       const p = byId.get(route().id)
       if (p)
         sharing(
@@ -563,35 +641,22 @@
           p.name + '（' + p.code + '） ' + p.brief,
         )
     },
-    'share-list': () => {
+    list: () => {
       const ids = listItems()
       if (ids.length)
         sharing('分享选品单', { list: ids.join('.') }, listText(ids))
     },
-    'copy-list': () => copy(listText(listItems())),
-    'copy-description': () => copy(overlay.dataset.copy),
-    'copy-link': () => copy(overlayLink),
-    contact: () => copy(shop.wechatId),
-    dismiss: () => closeModal(),
-    back: () => {
-      if (history.state?.fromCatalog) history.back()
-      else navigate({})
+    copy: (text) => {
+      showModal(
+        '复制内容',
+        closeButton() +
+          '<h2>长按复制</h2><textarea class="url-field" rows="5" readonly>' +
+          esc(text) +
+          '</textarea>',
+      )
+      overlay.querySelector('textarea').select()
     },
-    reset: () => navigate({}, false),
-    clear: () => {
-      phrase = ''
-      document.querySelector('#query').value = ''
-      renderGrid()
-      document.querySelector('#query').focus()
-    },
-    feature: () => {
-      filter = shop.feature.category
-      phrase = ''
-      document.querySelector('#query').value = ''
-      renderGrid()
-      document.querySelector('#catalog').scrollIntoView({ block: 'start' })
-    },
-    zoom: () => {
+    photo: () => {
       const p = byId.get(route().id)
       if (p)
         showModal(
@@ -605,9 +670,33 @@
         )
     },
   }
+  const actions = {
+    'shop-code': () => openDialog('shop'),
+    'share-product': () => openDialog('product'),
+    'share-list': () => openDialog('list'),
+    zoom: () => openDialog('photo'),
+    'copy-list': () => copy(listText(listItems())),
+    'copy-description': () => copy(overlay.dataset.copy),
+    'copy-link': () => copy(overlayLink),
+    contact: () => copy(shop.wechatId),
+    dismiss: dismissDialog,
+    back: () => {
+      if (history.state?.fromCatalog) history.back()
+      else navigate({}, false, true)
+    },
+    reset: () => navigate({}, false),
+    clear: () => {
+      setCatalog(filter, '', true)
+      document.querySelector('#query').focus()
+    },
+    feature: () => {
+      setCatalog(shop.feature.category, '')
+      document.querySelector('#catalog').scrollIntoView({ block: 'start' })
+    },
+  }
   document.addEventListener('click', (e) => {
     if (e.target === overlay) {
-      closeModal()
+      dismissDialog()
       return
     }
     const el = e.target.closest('a,button')
@@ -627,8 +716,7 @@
       return
     }
     if (el.dataset.category) {
-      filter = el.dataset.category
-      renderGrid()
+      setCatalog(el.dataset.category, phrase)
       return
     }
     if (Object.prototype.hasOwnProperty.call(actions, el.dataset.action))
@@ -636,13 +724,12 @@
   })
   document.addEventListener('input', (e) => {
     if (e.target.id === 'query') {
-      phrase = e.target.value
-      renderGrid()
+      setCatalog(filter, e.target.value, true)
     }
   })
   document.addEventListener('keydown', (e) => {
     if (overlay.hidden) return
-    if (e.key === 'Escape') closeModal()
+    if (e.key === 'Escape') dismissDialog()
     if (e.key === 'Tab') {
       const nodes = [
         ...overlay.querySelectorAll('button,a[href],input,textarea'),
@@ -659,16 +746,174 @@
       }
     }
   })
-  window.addEventListener('popstate', () => {
-    closeModal(false)
+  function restoreLocation() {
     const previous = history.state || {}
-    if (previous.filter) {
-      filter = previous.filter
-      phrase = previous.phrase || ''
+    dismissPending = false
+    const current = route()
+    const restoredFilter =
+      current.name === 'home' && current.category !== 'all'
+        ? current.category
+        : categoryName(previous.filter)
+          ? previous.filter
+          : 'all'
+    const restoredPhrase = previous.phrase || ''
+    if (
+      !overlay.hidden &&
+      !previous.catalogDialog &&
+      dialogPage === location.href &&
+      restoredFilter === filter &&
+      restoredPhrase === phrase
+    ) {
+      closeModal()
+      return
     }
+    closeModal(false)
+    filter = restoredFilter
+    phrase = restoredPhrase
     render()
-    requestAnimationFrame(() => window.scrollTo(0, previous.scroll || 0))
-  })
+    const dialog = previous.catalogDialog
+    if (dialog && Object.prototype.hasOwnProperty.call(dialogs, dialog.kind)) {
+      dialogs[dialog.kind](dialog.text)
+    }
+    if (typeof previous.scroll === 'number') {
+      requestAnimationFrame(() => window.scrollTo(0, previous.scroll))
+    }
+  }
+  window.addEventListener('popstate', restoreLocation)
+  function rememberBrowsePosition() {
+    if (!iosWeChat || route().name !== 'home') return
+    try {
+      // Do not carry search text or shared selections into a new visit.
+      if (phrase || (filter === 'all' && window.scrollY <= 0)) {
+        localStorage.removeItem(resumeKey)
+      } else {
+        localStorage.setItem(
+          resumeKey,
+          JSON.stringify({
+            filter,
+            scroll: Math.max(0, window.scrollY),
+            at: Date.now(),
+          }),
+        )
+      }
+    } catch (_) {
+      /* Browsing still works when local storage is unavailable. */
+    }
+  }
+  function resumeRecentCatalog() {
+    const current = route()
+    if (history.state || current.name !== 'home' || current.category !== 'all')
+      return
+    try {
+      const saved = JSON.parse(localStorage.getItem(resumeKey) || 'null')
+      localStorage.removeItem(resumeKey)
+      if (
+        !saved ||
+        !Number.isFinite(saved.at) ||
+        Date.now() - saved.at > 10 * 60 * 1000 ||
+        !Number.isFinite(saved.scroll)
+      )
+        return
+      const category = categoryName(saved.filter) ? saved.filter : 'all'
+      history.replaceState(
+        { filter: category, scroll: Math.max(0, saved.scroll) },
+        '',
+        catalogAddress(category),
+      )
+    } catch (_) {
+      /* Start at the catalog if the saved position is unavailable. */
+    }
+  }
+  function syncSwipeProtection() {
+    // Within the shop, the system back gesture should follow the real view history.
+    const atEntry =
+      iosWeChat &&
+      overlay.hidden &&
+      !history.state?.fromCatalog &&
+      !history.state?.catalogDialog &&
+      (window.visualViewport?.scale || 1) <= 1.01
+    document.documentElement.classList.toggle('wx-store-entry', atEntry)
+  }
+  function protectEntrySwipes() {
+    let drag = null
+    function finish() {
+      drag = null
+      document.removeEventListener('touchmove', move, true)
+    }
+    function move(event) {
+      const touch = event.touches[0]
+      if (
+        !drag ||
+        event.touches.length !== 1 ||
+        touch.identifier !== drag.id ||
+        !document.documentElement.classList.contains('wx-store-entry')
+      ) {
+        finish()
+        return
+      }
+      const dx = Math.abs(touch.clientX - drag.x)
+      const dy = Math.abs(touch.clientY - drag.y)
+      if (!drag.axis) {
+        if (Math.max(dx, dy) < 6) return
+        drag.axis = dx > dy ? 'horizontal' : 'vertical'
+      }
+      if (drag.axis === 'vertical' && !drag.gutter) {
+        finish()
+        return
+      }
+      if (event.cancelable) event.preventDefault()
+      // Only the narrow, empty edge cancels touchstart in WebKit. Forward its
+      // vertical drags to the document; the rest of the page scrolls natively.
+      if (drag.axis === 'vertical')
+        window.scrollBy(0, drag.lastY - touch.clientY)
+      drag.lastY = touch.clientY
+    }
+    document.addEventListener(
+      'touchstart',
+      (event) => {
+        finish()
+        if (
+          !document.documentElement.classList.contains('wx-store-entry') ||
+          event.touches.length !== 1 ||
+          !event.cancelable ||
+          !(event.target instanceof Element) ||
+          event.target.closest(
+            'input, textarea, select, [contenteditable="true"]',
+          ) ||
+          window.getSelection()?.isCollapsed === false
+        )
+          return
+        const t = event.touches[0]
+        const width = document.documentElement.clientWidth
+        const atEdge = t.clientX < 18 || t.clientX > width - 18
+        const gutter =
+          atEdge && !event.target.closest('a, button, label, [role="button"]')
+        if (gutter) event.preventDefault()
+        drag = {
+          id: t.identifier,
+          x: t.clientX,
+          y: t.clientY,
+          lastY: t.clientY,
+          gutter,
+          axis: '',
+        }
+        document.addEventListener('touchmove', move, {
+          capture: true,
+          passive: false,
+        })
+      },
+      { capture: true, passive: false },
+    )
+    document.addEventListener('touchend', finish, {
+      capture: true,
+      passive: true,
+    })
+    document.addEventListener('touchcancel', finish, {
+      capture: true,
+      passive: true,
+    })
+    window.visualViewport?.addEventListener('resize', syncSwipeProtection)
+  }
   window.addEventListener('storage', (e) => {
     if (e.key === storageKey || !e.key) {
       picks = loadPicks()
@@ -677,5 +922,22 @@
   })
   document.querySelector('#shop-name').textContent = shop.name
   document.querySelector('#shop-subtitle').textContent = shop.subtitle
-  render()
+  if (iosWeChat) {
+    protectEntrySwipes()
+    let positionTimer
+    window.addEventListener(
+      'scroll',
+      () => {
+        clearTimeout(positionTimer)
+        positionTimer = setTimeout(rememberBrowsePosition, 200)
+      },
+      { passive: true },
+    )
+    window.addEventListener('pagehide', rememberBrowsePosition)
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') rememberBrowsePosition()
+    })
+    resumeRecentCatalog()
+  }
+  restoreLocation()
 })()
